@@ -1,0 +1,448 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'AWS Lambda Email Notification Service with API Gateway integration'
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: 'lambda-email-service'
+    Description: 'Name of the project (used for resource naming)'
+  
+  Environment:
+    Type: String
+    Default: 'dev'
+    AllowedValues: ['dev', 'staging', 'prod']
+    Description: 'Environment name'
+  
+  FromEmail:
+    Type: String
+    Description: 'Email address to send notifications from (must be verified in SES)'
+    AllowedPattern: '^[^\s@]+@[^\s@]+\.[^\s@]+$'
+  
+  FromName:
+    Type: String
+    Default: 'AWS Notification Service'
+    Description: 'Display name for the sender'
+  
+  ReplyToEmail:
+    Type: String
+    Default: ''
+    Description: 'Reply-to email address (optional)'
+  
+  EnableApiKey:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: 'Whether to require API key for API Gateway access'
+  
+  LambdaTimeout:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    MaxValue: 900
+    Description: 'Lambda function timeout in seconds'
+  
+  LambdaMemorySize:
+    Type: Number
+    Default: 256
+    AllowedValues: [128, 256, 512, 1024, 2048, 3008]
+    Description: 'Lambda function memory size in MB'
+
+Conditions:
+  HasReplyToEmail: !Not [!Equals [!Ref ReplyToEmail, '']]
+  UseApiKey: !Equals [!Ref EnableApiKey, 'true']
+
+Resources:
+  # S3 Bucket for Lambda deployment package
+  LambdaDeploymentBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-lambda-deployments-${AWS::AccountId}'
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  # IAM Role for Lambda Function
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-lambda-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: SESAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ses:SendEmail
+                  - ses:SendTemplatedEmail
+                  - ses:SendRawEmail
+                Resource: '*'
+        - PolicyName: SSMParameterAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                  - ssm:GetParametersByPath
+                Resource: 
+                  - !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProjectName}-${Environment}/*'
+        - PolicyName: CloudWatchLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:*'
+
+  # Lambda Function
+  EmailNotificationFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-email-notification'
+      Runtime: nodejs18.x
+      Handler: index.handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: !Ref LambdaTimeout
+      MemorySize: !Ref LambdaMemorySize
+      Environment:
+        Variables:
+          FROM_EMAIL: !Ref FromEmail
+          FROM_NAME: !Ref FromName
+          REPLY_TO_EMAIL: !If [HasReplyToEmail, !Ref ReplyToEmail, !Ref 'AWS::NoValue']
+          SES_REGION: !Ref 'AWS::Region'
+          PARAMETER_STORE_PREFIX: !Sub '/${ProjectName}-${Environment}/'
+          ENVIRONMENT: !Ref Environment
+      Code:
+        ZipFile: |
+          const { SESClient, SendEmailCommand } = require('@aws-sdk/client-ses');
+          
+          exports.handler = async (event) => {
+            console.log('Received event:', JSON.stringify(event, null, 2));
+            
+            try {
+              // Parse request body
+              const body = JSON.parse(event.body || '{}');
+              const { to, subject, message, isHtml = false } = body;
+              
+              if (!to || !subject || !message) {
+                return {
+                  statusCode: 400,
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'Access-Control-Allow-Origin': '*'
+                  },
+                  body: JSON.stringify({
+                    success: false,
+                    error: 'Missing required fields: to, subject, message'
+                  })
+                };
+              }
+              
+              // Initialize SES client
+              const sesClient = new SESClient({ 
+                region: process.env.SES_REGION || process.env.AWS_DEFAULT_REGION || 'us-east-1'
+              });
+              
+              // Send email
+              const params = {
+                Source: process.env.FROM_EMAIL,
+                Destination: {
+                  ToAddresses: Array.isArray(to) ? to : [to]
+                },
+                Message: {
+                  Subject: { Data: subject },
+                  Body: isHtml 
+                    ? { Html: { Data: message } }
+                    : { Text: { Data: message } }
+                }
+              };
+              
+              if (process.env.REPLY_TO_EMAIL) {
+                params.ReplyToAddresses = [process.env.REPLY_TO_EMAIL];
+              }
+              
+              const command = new SendEmailCommand(params);
+              const result = await sesClient.send(command);
+              
+              return {
+                statusCode: 200,
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Access-Control-Allow-Origin': '*'
+                },
+                body: JSON.stringify({
+                  success: true,
+                  messageId: result.MessageId,
+                  message: 'Email sent successfully'
+                })
+              };
+              
+            } catch (error) {
+              console.error('Error sending email:', error);
+              
+              return {
+                statusCode: 500,
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Access-Control-Allow-Origin': '*'
+                },
+                body: JSON.stringify({
+                  success: false,
+                  error: error.message || 'Internal server error'
+                })
+              };
+            }
+          };
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Lambda Function Log Group
+  EmailNotificationFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${EmailNotificationFunction}'
+      RetentionInDays: 14
+
+  # API Gateway REST API
+  EmailNotificationApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-api'
+      Description: 'API for Lambda Email Notification Service'
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # API Gateway Resource
+  SendEmailResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref EmailNotificationApi
+      ParentId: !GetAtt EmailNotificationApi.RootResourceId
+      PathPart: 'send-email'
+
+  # API Gateway Method (POST)
+  SendEmailMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref EmailNotificationApi
+      ResourceId: !Ref SendEmailResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      ApiKeyRequired: !If [UseApiKey, true, false]
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${EmailNotificationFunction.Arn}/invocations'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseModels:
+            application/json: Empty
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Origin: true
+        - StatusCode: 400
+          ResponseModels:
+            application/json: Empty
+        - StatusCode: 500
+          ResponseModels:
+            application/json: Empty
+
+  # API Gateway Method (OPTIONS for CORS)
+  SendEmailOptionsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref EmailNotificationApi
+      ResourceId: !Ref SendEmailResource
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: MOCK
+        IntegrationResponses:
+          - StatusCode: 200
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token'"
+              method.response.header.Access-Control-Allow-Methods: "'POST,OPTIONS'"
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+        RequestTemplates:
+          application/json: '{"statusCode": 200}'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Headers: true
+            method.response.header.Access-Control-Allow-Methods: true
+            method.response.header.Access-Control-Allow-Origin: true
+
+  # API Gateway Deployment
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - SendEmailMethod
+      - SendEmailOptionsMethod
+    Properties:
+      RestApiId: !Ref EmailNotificationApi
+      StageName: !Ref Environment
+      Description: !Sub 'Deployment for ${Environment} stage - ${AWS::StackName}'
+
+  # API Gateway Usage Plan (if API key is enabled)
+  ApiUsagePlan:
+    Type: AWS::ApiGateway::UsagePlan
+    Condition: UseApiKey
+    DependsOn:
+      - ApiDeployment
+    Properties:
+      UsagePlanName: !Sub '${ProjectName}-${Environment}-usage-plan'
+      Description: 'Usage plan for email notification API'
+      ApiStages:
+        - ApiId: !Ref EmailNotificationApi
+          Stage: !Ref Environment
+      Throttle:
+        RateLimit: 100
+        BurstLimit: 200
+      Quota:
+        Limit: 10000
+        Period: DAY
+
+  # API Key (if enabled)
+  ApiKey:
+    Type: AWS::ApiGateway::ApiKey
+    Condition: UseApiKey
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-api-key'
+      Description: 'API Key for email notification service'
+      Enabled: true
+
+  # API Gateway Usage Plan Key (if API key is enabled)
+  ApiUsagePlanKey:
+    Type: AWS::ApiGateway::UsagePlanKey
+    Condition: UseApiKey
+    Properties:
+      KeyId: !Ref ApiKey
+      KeyType: API_KEY
+      UsagePlanId: !Ref ApiUsagePlan
+
+  # Lambda Permission for API Gateway
+  ApiGatewayInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref EmailNotificationFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${EmailNotificationApi}/${Environment}/POST/send-email'
+
+  # SSM Parameters for configuration
+  FromEmailParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/${ProjectName}-${Environment}/email/fromEmail'
+      Type: String
+      Value: !Ref FromEmail
+      Description: 'Email address to send notifications from'
+
+  FromNameParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/${ProjectName}-${Environment}/email/fromName'
+      Type: String
+      Value: !Ref FromName
+      Description: 'Display name for the sender'
+
+  ReplyToEmailParameter:
+    Type: AWS::SSM::Parameter
+    Condition: HasReplyToEmail
+    Properties:
+      Name: !Sub '/${ProjectName}-${Environment}/email/replyTo'
+      Type: String
+      Value: !Ref ReplyToEmail
+      Description: 'Reply-to email address'
+
+  EmailRegionParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/${ProjectName}-${Environment}/email/region'
+      Type: String
+      Value: !Ref 'AWS::Region'
+      Description: 'AWS region for SES'
+
+  DefaultSubjectParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/${ProjectName}-${Environment}/notification/defaultSubject'
+      Type: String
+      Value: 'AWS Lambda Notification'
+      Description: 'Default email subject'
+
+  EnableHtmlParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/${ProjectName}-${Environment}/notification/enableHtml'
+      Type: String
+      Value: 'true'
+      Description: 'Enable HTML email format'
+
+Outputs:
+  ApiEndpoint:
+    Description: 'API Gateway endpoint URL for sending emails'
+    Value: !Sub 'https://${EmailNotificationApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}/send-email'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-api-endpoint'
+
+  ApiKey:
+    Condition: UseApiKey
+    Description: 'API Key for accessing the service'
+    Value: !Ref ApiKey
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-api-key'
+
+  LambdaFunctionName:
+    Description: 'Name of the Lambda function'
+    Value: !Ref EmailNotificationFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-lambda-function'
+
+  LambdaFunctionArn:
+    Description: 'ARN of the Lambda function'
+    Value: !GetAtt EmailNotificationFunction.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-lambda-arn'
+
+  S3DeploymentBucket:
+    Description: 'S3 bucket for Lambda deployment packages'
+    Value: !Ref LambdaDeploymentBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-deployment-bucket'
+
+  IAMRole:
+    Description: 'IAM role ARN for the Lambda function'
+    Value: !GetAtt LambdaExecutionRole.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-lambda-role-arn'

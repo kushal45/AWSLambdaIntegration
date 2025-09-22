@@ -1,0 +1,94 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Bootstrap - CloudFormation Service Role for deploying API Gateway, Lambda, SSM, Logs, SES, S3, and IAM components'
+
+Parameters:
+  RoleName:
+    Type: String
+    Default: 'lambda-email-cfn-service-role'
+    Description: 'Name of the CloudFormation service role'
+
+Resources:
+  CfnServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref RoleName
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudformation.amazonaws.com
+            Action: 'sts:AssumeRole'
+      Policies:
+        - PolicyName: CloudFormationDeploymentPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Allow full CFN so it can manage nested operations
+              - Effect: Allow
+                Action: 'cloudformation:*'
+                Resource: '*'
+              # API Gateway required operations
+              - Effect: Allow
+                Action: 'apigateway:*'
+                Resource: '*'
+              # Lambda operations
+              - Effect: Allow
+                Action: 'lambda:*'
+                Resource: '*'
+              # CloudWatch Logs
+              - Effect: Allow
+                Action: 'logs:*'
+                Resource: '*'
+              # SSM Parameters (full access needed for CFN parameter resources)
+              - Effect: Allow
+                Action:
+                  - 'ssm:PutParameter'
+                  - 'ssm:GetParameter'
+                  - 'ssm:GetParameters'
+                  - 'ssm:GetParametersByPath'
+                  - 'ssm:DeleteParameter'
+                  - 'ssm:DescribeParameters'
+                  - 'ssm:AddTagsToResource'
+                  - 'ssm:RemoveTagsFromResource'
+                  - 'ssm:ListTagsForResource'
+                Resource: '*'
+              # S3 access for packaging if needed
+              - Effect: Allow
+                Action: 's3:*'
+                Resource: '*'
+              # SES for email identity
+              - Effect: Allow
+                Action:
+                  - 'ses:SendEmail'
+                  - 'ses:SendRawEmail'
+                  - 'ses:SendTemplatedEmail'
+                  - 'ses:ListVerifiedEmailAddresses'
+                  - 'ses:CreateEmailIdentity'
+                  - 'ses:GetEmailIdentity'
+                  - 'ses:TagResource'
+                  - 'ses:UntagResource'
+                  - 'ses:ListTagsForResource'
+                Resource: '*'
+              # IAM to create/attach policies for Lambda execution role in the app template
+              - Effect: Allow
+                Action:
+                  - 'iam:CreateRole'
+                  - 'iam:DeleteRole'
+                  - 'iam:AttachRolePolicy'
+                  - 'iam:DetachRolePolicy'
+                  - 'iam:PutRolePolicy'
+                  - 'iam:DeleteRolePolicy'
+                  - 'iam:GetRole'
+                  - 'iam:PassRole'
+                  - 'iam:TagRole'
+                  - 'iam:UntagRole'
+                  - 'iam:ListRoleTags'
+                Resource: '*'
+
+Outputs:
+  RoleArn:
+    Description: 'ARN of the CloudFormation service role'
+    Value: !GetAtt CfnServiceRole.Arn
+    Export:
+      Name: !Sub '${RoleName}-Arn'

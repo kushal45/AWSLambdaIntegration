@@ -1,0 +1,35 @@
+{
+  "name": "aws-lambda-email-integration",
+  "version": "1.0.0",
+  "description": "AWS Lambda integration with API Gateway for email notifications",
+  "main": "src/lambda/emailNotification.js",
+  "scripts": {
+    "test": "jest",
+    "deploy": "node scripts/deploy.js",
+    "configure": "node scripts/configure.js",
+    "bootstrap:iam": "node scripts/bootstrap-iam.js",
+    "build": "zip -r lambda-deployment.zip src/ node_modules/",
+    "validate-template": "aws cloudformation validate-template --template-body file://cloudformation/template.yaml"
+  },
+  "keywords": [
+    "aws",
+    "lambda",
+    "api-gateway",
+    "ses",
+    "email",
+    "notifications"
+  ],
+  "author": "Kushal Bhattacharya",
+  "license": "MIT",
+  "dependencies": {
+    "aws-sdk": "^2.1500.0",
+    "@aws-sdk/client-ses": "^3.450.0",
+    "@aws-sdk/client-ssm": "^3.450.0",
+    "dotenv": "^16.3.1",
+    "joi": "^17.11.0"
+  },
+  "devDependencies": {
+    "jest": "^29.7.0",
+    "aws-sdk-mock": "^5.8.0"
+  }
+}
